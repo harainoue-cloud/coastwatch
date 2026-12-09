@@ -10,11 +10,9 @@ import uvicorn
 
 app = FastAPI()
 
-# Your official live Render URL
-CLOUD_WIND_URL = "https://onrender.com"
+CLOUD_PUSH_URL = "https://onrender.com"
 last_cloud_push = 0.0
 
-# Stores the latest reading in memory
 latest_data = {
     "speed_kmh": 0.0,
     "status": "Waiting for ESP32...",
@@ -38,11 +36,17 @@ def get_classification(kmh: float) -> str:
     return "Gale / Hazardous Wind"
 
 
+def save_reading(speed_kmh: float):
+    latest_data["speed_kmh"] = round(speed_kmh, 2)
+    latest_data["status"] = get_classification(speed_kmh)
+    latest_data["timestamp"] = datetime.now(ZoneInfo("Asia/Manila")).strftime("%I:%M:%S %p")
+
+
 async def forward_to_render(speed_kmh: float):
-    """Forwards the latest wind reading to your official Render website."""
+    """Forwards the latest wind reading to Render via GET (bypasses proxy POST 405)."""
     try:
         async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            res = await client.post(CLOUD_WIND_URL, json={"speed_kmh": speed_kmh})
+            res = await client.get(CLOUD_PUSH_URL, params={"speed_kmh": speed_kmh})
             print(f"[Cloud Relay -> Render] HTTP {res.status_code}")
     except Exception as e:
         print(f"[Cloud Relay Offline]: {e}")
@@ -51,16 +55,21 @@ async def forward_to_render(speed_kmh: float):
 @app.post("/api/wind")
 def update_wind(reading: WindReading, background_tasks: BackgroundTasks):
     global last_cloud_push
-    latest_data["speed_kmh"] = round(reading.speed_kmh, 2)
-    latest_data["status"] = get_classification(reading.speed_kmh)
-    latest_data["timestamp"] = datetime.now(ZoneInfo("Asia/Manila")).strftime("%I:%M:%S %p")
+    save_reading(reading.speed_kmh)
 
-    # Forward to https://onrender.com every 2 seconds
-    now = time.time()
-    if now - last_cloud_push >= 2.0:
-        last_cloud_push = now
-        background_tasks.add_task(forward_to_render, latest_data["speed_kmh"])
+    # Only forward when running locally (avoids infinite loop on Render)
+    if not os.environ.get("RENDER"):
+        now = time.time()
+        if now - last_cloud_push >= 2.0:
+            last_cloud_push = now
+            background_tasks.add_task(forward_to_render, latest_data["speed_kmh"])
 
+    return {"ok": True}
+
+
+@app.get("/api/push")
+def push_wind(speed_kmh: float):
+    save_reading(speed_kmh)
     return {"ok": True}
 
 
