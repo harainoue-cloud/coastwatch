@@ -1,10 +1,18 @@
+import os
+import time
 from datetime import datetime
-from fastapi import FastAPI
+from zoneinfo import ZoneInfo
+from fastapi import FastAPI, BackgroundTasks
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+import httpx
 import uvicorn
 
 app = FastAPI()
+
+# Your official live Render URL
+CLOUD_WIND_URL = "https://onrender.com"
+last_cloud_push = 0.0
 
 # Stores the latest reading in memory
 latest_data = {
@@ -15,37 +23,55 @@ latest_data = {
 
 
 class WindReading(BaseModel):
-  speed_kmh: float
+    speed_kmh: float
 
 
 def get_classification(kmh: float) -> str:
-  if kmh < 6:
-    return "Calm"
-  if kmh < 20:
-    return "Light Breeze"
-  if kmh < 39:
-    return "Moderate to Fresh Breeze"
-  if kmh < 62:
-    return "Strong Wind (Caution)"
-  return "Gale / Hazardous Wind"
+    if kmh < 6:
+        return "Calm"
+    if kmh < 20:
+        return "Light Breeze"
+    if kmh < 39:
+        return "Moderate to Fresh Breeze"
+    if kmh < 62:
+        return "Strong Wind (Caution)"
+    return "Gale / Hazardous Wind"
+
+
+async def forward_to_render(speed_kmh: float):
+    """Forwards the latest wind reading to your official Render website."""
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            res = await client.post(CLOUD_WIND_URL, json={"speed_kmh": speed_kmh})
+            print(f"[Cloud Relay -> Render] HTTP {res.status_code}")
+    except Exception as e:
+        print(f"[Cloud Relay Offline]: {e}")
 
 
 @app.post("/api/wind")
-def update_wind(reading: WindReading):
-  latest_data["speed_kmh"] = round(reading.speed_kmh, 2)
-  latest_data["status"] = get_classification(reading.speed_kmh)
-  latest_data["timestamp"] = datetime.now().strftime("%I:%M:%S %p")
-  return {"ok": True}
+def update_wind(reading: WindReading, background_tasks: BackgroundTasks):
+    global last_cloud_push
+    latest_data["speed_kmh"] = round(reading.speed_kmh, 2)
+    latest_data["status"] = get_classification(reading.speed_kmh)
+    latest_data["timestamp"] = datetime.now(ZoneInfo("Asia/Manila")).strftime("%I:%M:%S %p")
+
+    # Forward to https://onrender.com every 2 seconds
+    now = time.time()
+    if now - last_cloud_push >= 2.0:
+        last_cloud_push = now
+        background_tasks.add_task(forward_to_render, latest_data["speed_kmh"])
+
+    return {"ok": True}
 
 
 @app.get("/api/wind")
 def read_wind():
-  return latest_data
+    return latest_data
 
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-  return """
+    return """
     <!DOCTYPE html>
     <html>
     <head>
@@ -83,13 +109,6 @@ def dashboard():
     </html>
     """
 
-
-if __name__ == "__main__":
-  uvicorn.run(app, host="0.0.0.0", port=8000)
-
-
-import os
-import uvicorn
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
