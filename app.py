@@ -10,7 +10,7 @@ import uvicorn
 
 app = FastAPI()
 
-CLOUD_PUSH_URL = "https://onrender.com"
+CLOUD_PUSH_URL = "https://coastwatch.onrender.com/api/push"
 last_cloud_push = 0.0
 
 latest_data = {
