@@ -1,5 +1,6 @@
 import os
 import time
+import base64
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, BackgroundTasks, Request
@@ -54,17 +55,17 @@ def init_db():
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    CREATE TABLE IF NOT EXISTS coastwatch_state (
+                    CREATE TABLE IF NOT EXISTS coastwatch_v2 (
                         id INT PRIMARY KEY,
                         speed_kmh DOUBLE PRECISION,
                         status TEXT,
                         wind_timestamp TEXT,
-                        img_bytes BYTEA,
+                        img_b64 TEXT,
                         img_timestamp TEXT
                     )
                 """)
-                cur.execute("INSERT INTO coastwatch_state (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
-                cur.execute("SELECT speed_kmh, status, wind_timestamp, img_bytes, img_timestamp FROM coastwatch_state WHERE id = 1")
+                cur.execute("INSERT INTO coastwatch_v2 (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
+                cur.execute("SELECT speed_kmh, status, wind_timestamp, img_b64, img_timestamp FROM coastwatch_v2 WHERE id = 1")
                 row = cur.fetchone()
                 if row and row[2]:
                     latest_data["speed_kmh"] = row[0] or 0.0
@@ -72,7 +73,7 @@ def init_db():
                     latest_data["timestamp"] = row[2]
                     latest_data["last_seen"] = 1.0
                 if row and row[3]:
-                    latest_image["bytes"] = bytes(row[3])
+                    latest_image["bytes"] = base64.b64decode(row[3])
                     latest_image["timestamp"] = row[4] or "No photo yet"
                     latest_image["last_seen"] = 1.0
     except Exception as e:
@@ -85,7 +86,7 @@ def save_wind_to_db(speed_kmh: float, status: str, ts: str):
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE coastwatch_state SET speed_kmh = %s, status = %s, wind_timestamp = %s WHERE id = 1",
+                    "UPDATE coastwatch_v2 SET speed_kmh = %s, status = %s, wind_timestamp = %s WHERE id = 1",
                     (speed_kmh, status, ts),
                 )
     except Exception as e:
@@ -95,11 +96,12 @@ def save_image_to_db(img_bytes: bytes, ts: str):
     if not DATABASE_URL:
         return
     try:
+        img_b64 = base64.b64encode(img_bytes).decode("ascii")
         with psycopg.connect(DATABASE_URL) as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE coastwatch_state SET img_bytes = %s, img_timestamp = %s WHERE id = 1",
-                    (img_bytes, ts),
+                    "UPDATE coastwatch_v2 SET img_b64 = %s, img_timestamp = %s WHERE id = 1",
+                    (img_b64, ts),
                 )
     except Exception as e:
         print(f"[DB Image Save Error]: {e}")
@@ -173,6 +175,7 @@ def read_wind():
 @app.post("/api/upload-image")
 async def upload_image(request: Request, background_tasks: BackgroundTasks):
     img_bytes = await request.body()
+    print(f"[Camera Upload] Received {len(img_bytes)} bytes")
     if img_bytes:
         latest_image["bytes"] = img_bytes
         latest_image["timestamp"] = get_manila_now()
@@ -251,32 +254,32 @@ def dashboard():
                 const res = await fetch('/api/wind');
                 const data = await res.json();
                 document.getElementById('val').innerText = data.speed_kmh.toFixed(1);
-                const badge = document.getElementById('status');
+                                const badge = document.getElementById('status');
                 badge.innerText = data.status;
                 if (data.offline) {
-badge.classList.add('offline');
-} else {
-badge.classList.remove('offline');
-}
-document.getElementById('time').innerText = data.timestamp;
-}
-async function fetchCam() {
-const metaRes = await fetch('/api/image-meta');
-const meta = await metaRes.json();
-const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
-const suffix = meta.offline ? ")" : "";
-document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
-if (meta.has_image) {
-const img = document.getElementById('camImg');
-img.src = '/api/latest-image?t=' + Date.now();
-img.style.display = 'block';
-}
-}
-setInterval(updateClock, 1000);
-setInterval(fetchWind, 2000);
-setInterval(fetchCam, 5000);
-updateClock();
-fetchWind();
+                    badge.classList.add('offline');
+                } else {
+                    badge.classList.remove('offline');
+                }
+                document.getElementById('time').innerText = data.timestamp;
+            }
+            async function fetchCam() {
+                const metaRes = await fetch('/api/image-meta');
+                const meta = await metaRes.json();
+                const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
+                const suffix = meta.offline ? ")" : "";
+                document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
+                if (meta.has_image) {
+                    const img = document.getElementById('camImg');
+                    img.src = '/api/latest-image?t=' + Date.now();
+                    img.style.display = 'block';
+                }
+            }
+            setInterval(updateClock, 1000);
+            setInterval(fetchWind, 2000);
+            setInterval(fetchCam, 5000);
+            updateClock();
+            fetchWind();
             fetchCam();
         </script>
     </body>
