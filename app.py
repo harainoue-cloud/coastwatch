@@ -1,6 +1,5 @@
 import os
 import time
-import base64
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, BackgroundTasks, Request
@@ -8,15 +7,12 @@ from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 import httpx
 import uvicorn
-import psycopg
 
 app = FastAPI()
 
 CLOUD_PUSH_URL = "https://coastwatch.onrender.com/api/push"
 CLOUD_IMAGE_URL = "https://coastwatch.onrender.com/api/upload-image"
-DATABASE_URL = os.environ.get("DATABASE_URL")
 last_cloud_push = 0.0
-last_db_save = 0.0
 
 latest_data = {
     "speed_kmh": 0.0,
@@ -48,76 +44,11 @@ def get_classification(kmh: float) -> str:
         return "Strong Wind (Caution)"
     return "Gale / Hazardous Wind"
 
-def init_db():
-    if not DATABASE_URL:
-        return
-    try:
-        with psycopg.connect(DATABASE_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS coastwatch_v2 (
-                        id INT PRIMARY KEY,
-                        speed_kmh DOUBLE PRECISION,
-                        status TEXT,
-                        wind_timestamp TEXT,
-                        img_b64 TEXT,
-                        img_timestamp TEXT
-                    )
-                """)
-                cur.execute("INSERT INTO coastwatch_v2 (id) VALUES (1) ON CONFLICT (id) DO NOTHING")
-                cur.execute("SELECT speed_kmh, status, wind_timestamp, img_b64, img_timestamp FROM coastwatch_v2 WHERE id = 1")
-                row = cur.fetchone()
-                if row and row[2]:
-                    latest_data["speed_kmh"] = row[0] or 0.0
-                    latest_data["status"] = row[1] or "Waiting for ESP32..."
-                    latest_data["timestamp"] = row[2]
-                    latest_data["last_seen"] = 1.0
-                if row and row[3]:
-                    latest_image["bytes"] = base64.b64decode(row[3])
-                    latest_image["timestamp"] = row[4] or "No photo yet"
-                    latest_image["last_seen"] = 1.0
-    except Exception as e:
-        print(f"[DB Init Warning]: {e}")
-
-def save_wind_to_db(speed_kmh: float, status: str, ts: str):
-    if not DATABASE_URL:
-        return
-    try:
-        with psycopg.connect(DATABASE_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE coastwatch_v2 SET speed_kmh = %s, status = %s, wind_timestamp = %s WHERE id = 1",
-                    (speed_kmh, status, ts),
-                )
-    except Exception as e:
-        print(f"[DB Wind Save Error]: {e}")
-
-def save_image_to_db(img_bytes: bytes, ts: str):
-    if not DATABASE_URL:
-        return
-    try:
-        img_b64 = base64.b64encode(img_bytes).decode("ascii")
-        with psycopg.connect(DATABASE_URL) as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "UPDATE coastwatch_v2 SET img_b64 = %s, img_timestamp = %s WHERE id = 1",
-                    (img_b64, ts),
-                )
-    except Exception as e:
-        print(f"[DB Image Save Error]: {e}")
-
-init_db()
-
-def save_reading(speed_kmh: float, background_tasks: BackgroundTasks = None):
-    global last_db_save
+def save_reading(speed_kmh: float):
     latest_data["speed_kmh"] = round(speed_kmh, 2)
     latest_data["status"] = get_classification(speed_kmh)
     latest_data["timestamp"] = get_manila_now()
     latest_data["last_seen"] = time.time()
-
-    if DATABASE_URL and background_tasks and (time.time() - last_db_save >= 5.0):
-        last_db_save = time.time()
-        background_tasks.add_task(save_wind_to_db, latest_data["speed_kmh"], latest_data["status"], latest_data["timestamp"])
 
 async def forward_to_render(speed_kmh: float):
     try:
@@ -142,7 +73,7 @@ async def forward_image_to_render(img_bytes: bytes):
 @app.post("/api/wind")
 def update_wind(reading: WindReading, background_tasks: BackgroundTasks):
     global last_cloud_push
-    save_reading(reading.speed_kmh, background_tasks)
+    save_reading(reading.speed_kmh)
 
     if not os.environ.get("RENDER"):
         now = time.time()
@@ -153,8 +84,8 @@ def update_wind(reading: WindReading, background_tasks: BackgroundTasks):
     return {"ok": True}
 
 @app.get("/api/push")
-def push_wind(speed_kmh: float, background_tasks: BackgroundTasks):
-    save_reading(speed_kmh, background_tasks)
+def push_wind(speed_kmh: float):
+    save_reading(speed_kmh)
     return {"ok": True}
 
 @app.get("/api/wind")
@@ -170,18 +101,16 @@ def read_wind():
         "status": status_text,
         "timestamp": latest_data["timestamp"],
         "offline": is_offline,
+        "has_data": latest_data["last_seen"] > 0,
     }
 
 @app.post("/api/upload-image")
 async def upload_image(request: Request, background_tasks: BackgroundTasks):
     img_bytes = await request.body()
-    print(f"[Camera Upload] Received {len(img_bytes)} bytes")
     if img_bytes:
         latest_image["bytes"] = img_bytes
         latest_image["timestamp"] = get_manila_now()
         latest_image["last_seen"] = time.time()
-        if DATABASE_URL:
-            background_tasks.add_task(save_image_to_db, img_bytes, latest_image["timestamp"])
         if not os.environ.get("RENDER"):
             background_tasks.add_task(forward_image_to_render, img_bytes)
     return {"ok": True, "size": len(img_bytes)}
@@ -250,31 +179,75 @@ def dashboard():
                 };
                 document.getElementById('liveClock').innerText = now.toLocaleString('en-PH', opts) + ' PHT';
             }
-            async function fetchWind() {
-                const res = await fetch('/api/wind');
-                const data = await res.json();
-                document.getElementById('val').innerText = data.speed_kmh.toFixed(1);
-                                const badge = document.getElementById('status');
-                badge.innerText = data.status;
-                if (data.offline) {
+
+            function renderWind(speed, status, timestamp, offline) {
+                document.getElementById('val').innerText = Number(speed).toFixed(1);
+                const badge = document.getElementById('status');
+                badge.innerText = status;
+                if (offline) {
                     badge.classList.add('offline');
                 } else {
                     badge.classList.remove('offline');
                 }
-                document.getElementById('time').innerText = data.timestamp;
+                document.getElementById('time').innerText = timestamp;
             }
+
+            async function fetchWind() {
+                try {
+                    const res = await fetch('/api/wind');
+                    const data = await res.json();
+                    if (data.has_data) {
+                        localStorage.setItem('cw_wind', JSON.stringify(data));
+                        renderWind(data.speed_kmh, data.status, data.timestamp, data.offline);
+                    } else {
+                        const saved = localStorage.getItem('cw_wind');
+                        if (saved) {
+                            const prev = JSON.parse(saved);
+                            renderWind(prev.speed_kmh, `Station Offline (Last seen: ${prev.timestamp})`, prev.timestamp, true);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            function saveBlobToStorage(blob) {
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    try { localStorage.setItem('cw_cam_img', reader.result); } catch (e) {}
+                };
+                reader.readAsDataURL(blob);
+            }
+
             async function fetchCam() {
-                const metaRes = await fetch('/api/image-meta');
-                const meta = await metaRes.json();
-                const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
-                const suffix = meta.offline ? ")" : "";
-                document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
-                if (meta.has_image) {
+                try {
+                    const metaRes = await fetch('/api/image-meta');
+                    const meta = await metaRes.json();
                     const img = document.getElementById('camImg');
-                    img.src = '/api/latest-image?t=' + Date.now();
-                    img.style.display = 'block';
-                }
+
+                    if (meta.has_image) {
+                        localStorage.setItem('cw_cam_time', meta.timestamp);
+                        const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
+                        const suffix = meta.offline ? ")" : "";
+                        document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
+
+                        const imgRes = await fetch('/api/latest-image?t=' + Date.now());
+                        if (imgRes.status === 200) {
+                            const blob = await imgRes.blob();
+                            img.src = URL.createObjectURL(blob);
+                            img.style.display = 'block';
+                            saveBlobToStorage(blob);
+                        }
+                    } else {
+                        const savedImg = localStorage.getItem('cw_cam_img');
+                        const savedTime = localStorage.getItem('cw_cam_time');
+                        if (savedImg && savedTime) {
+                            img.src = savedImg;
+                            img.style.display = 'block';
+                            document.getElementById('camTime').innerText = `Camera Offline (Last photo: ${savedTime})`;
+                        }
+                    }
+                } catch (e) {}
             }
+
             setInterval(updateClock, 1000);
             setInterval(fetchWind, 2000);
             setInterval(fetchCam, 5000);
