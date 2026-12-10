@@ -2,8 +2,8 @@ import os
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from fastapi import FastAPI, BackgroundTasks, Request
-from fastapi.responses import HTMLResponse, Response
+from fastapi import FastAPI, BackgroundTasks
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 import httpx
 import uvicorn
@@ -11,19 +11,12 @@ import uvicorn
 app = FastAPI()
 
 CLOUD_PUSH_URL = "https://coastwatch.onrender.com/api/push"
-CLOUD_IMAGE_URL = "https://coastwatch.onrender.com/api/upload-image"
 last_cloud_push = 0.0
 
 latest_data = {
     "speed_kmh": 0.0,
     "status": "Waiting for ESP32...",
     "timestamp": "No data yet",
-    "last_seen": 0.0,
-}
-
-latest_image = {
-    "bytes": b"",
-    "timestamp": "Waiting for ESP32-CAM...",
     "last_seen": 0.0,
 }
 
@@ -57,18 +50,6 @@ async def forward_to_render(speed_kmh: float):
             print(f"[Cloud Wind Relay -> Render] HTTP {res.status_code}")
     except Exception as e:
         print(f"[Cloud Wind Relay Offline]: {e}")
-
-async def forward_image_to_render(img_bytes: bytes):
-    try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
-            res = await client.post(
-                CLOUD_IMAGE_URL,
-                content=img_bytes,
-                headers={"Content-Type": "image/jpeg"},
-            )
-            print(f"[Cloud Photo Relay -> Render] HTTP {res.status_code}")
-    except Exception as e:
-        print(f"[Cloud Photo Relay Offline]: {e}")
 
 @app.post("/api/wind")
 def update_wind(reading: WindReading, background_tasks: BackgroundTasks):
@@ -104,32 +85,6 @@ def read_wind():
         "has_data": latest_data["last_seen"] > 0,
     }
 
-@app.post("/api/upload-image")
-async def upload_image(request: Request, background_tasks: BackgroundTasks):
-    img_bytes = await request.body()
-    if img_bytes:
-        latest_image["bytes"] = img_bytes
-        latest_image["timestamp"] = get_manila_now()
-        latest_image["last_seen"] = time.time()
-        if not os.environ.get("RENDER"):
-            background_tasks.add_task(forward_image_to_render, img_bytes)
-    return {"ok": True, "size": len(img_bytes)}
-
-@app.get("/api/latest-image")
-def get_latest_image():
-    if not latest_image["bytes"]:
-        return Response(status_code=204)
-    return Response(content=latest_image["bytes"], media_type="image/jpeg")
-
-@app.get("/api/image-meta")
-def get_image_meta():
-    cam_offline = latest_image["last_seen"] > 0 and (time.time() - latest_image["last_seen"]) > 45
-    return {
-        "has_image": len(latest_image["bytes"]) > 0,
-        "timestamp": latest_image["timestamp"],
-        "offline": cam_offline,
-    }
-
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
     return """
@@ -139,16 +94,15 @@ def dashboard():
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>CoastWatch Live</title>
         <style>
-            body { font-family: sans-serif; background: #0f172a; color: white; display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 24px 12px; margin: 0; }
+            body { font-family: sans-serif; background: #0f172a; color: white; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; gap: 20px; padding: 24px 12px; margin: 0; }
             .live-clock { color: #94a3b8; font-size: 0.95rem; font-weight: bold; letter-spacing: 0.3px; }
-            .card { background: #1e293b; padding: 28px; border-radius: 16px; text-align: center; width: 90%; max-width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
+            .card { background: #1e293b; padding: 32px; border-radius: 16px; text-align: center; width: 90%; max-width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
             h2 { color: #38bdf8; margin-top: 0; }
             .speed { font-size: 4rem; font-weight: bold; margin: 16px 0; }
             .unit { font-size: 1.2rem; color: #94a3b8; }
             .badge { background: #0284c7; padding: 8px 16px; border-radius: 20px; display: inline-block; font-weight: bold; transition: background 0.3s; }
             .badge.offline { background: #64748b; }
             .time { margin-top: 16px; color: #94a3b8; font-size: 0.9rem; }
-            img { width: 100%; border-radius: 12px; border: 2px solid #334155; display: none; margin-top: 12px; }
         </style>
     </head>
     <body>
@@ -158,11 +112,6 @@ def dashboard():
             <div class="speed"><span id="val">0.0</span> <span class="unit">km/h</span></div>
             <div class="badge" id="status">Waiting for ESP32...</div>
             <div class="time">Updated: <span id="time">--</span></div>
-        </div>
-        <div class="card">
-            <h2>Coastal Live Feed</h2>
-            <img id="camImg" alt="Coastal View" />
-            <div class="time" id="camTime">Waiting for ESP32-CAM...</div>
         </div>
         <script>
             function updateClock() {
@@ -209,51 +158,10 @@ def dashboard():
                 } catch (e) {}
             }
 
-            function saveBlobToStorage(blob) {
-                const reader = new FileReader();
-                reader.onloadend = () => {
-                    try { localStorage.setItem('cw_cam_img', reader.result); } catch (e) {}
-                };
-                reader.readAsDataURL(blob);
-            }
-
-            async function fetchCam() {
-                try {
-                    const metaRes = await fetch('/api/image-meta');
-                    const meta = await metaRes.json();
-                    const img = document.getElementById('camImg');
-
-                    if (meta.has_image) {
-                        localStorage.setItem('cw_cam_time', meta.timestamp);
-                        const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
-                        const suffix = meta.offline ? ")" : "";
-                        document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
-
-                        const imgRes = await fetch('/api/latest-image?t=' + Date.now());
-                        if (imgRes.status === 200) {
-                            const blob = await imgRes.blob();
-                            img.src = URL.createObjectURL(blob);
-                            img.style.display = 'block';
-                            saveBlobToStorage(blob);
-                        }
-                    } else {
-                        const savedImg = localStorage.getItem('cw_cam_img');
-                        const savedTime = localStorage.getItem('cw_cam_time');
-                        if (savedImg && savedTime) {
-                            img.src = savedImg;
-                            img.style.display = 'block';
-                            document.getElementById('camTime').innerText = `Camera Offline (Last photo: ${savedTime})`;
-                        }
-                    }
-                } catch (e) {}
-            }
-
             setInterval(updateClock, 1000);
             setInterval(fetchWind, 2000);
-            setInterval(fetchCam, 5000);
             updateClock();
             fetchWind();
-            fetchCam();
         </script>
     </body>
     </html>
