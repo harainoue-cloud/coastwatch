@@ -18,15 +18,20 @@ latest_data = {
     "speed_kmh": 0.0,
     "status": "Waiting for ESP32...",
     "timestamp": "No data yet",
+    "last_seen": 0.0,
 }
 
 latest_image = {
     "bytes": b"",
     "timestamp": "Waiting for ESP32-CAM...",
+    "last_seen": 0.0,
 }
 
 class WindReading(BaseModel):
     speed_kmh: float
+
+def get_manila_now() -> str:
+    return datetime.now(ZoneInfo("Asia/Manila")).strftime("%b %d, %Y • %I:%M:%S %p")
 
 def get_classification(kmh: float) -> str:
     if kmh < 6:
@@ -42,7 +47,8 @@ def get_classification(kmh: float) -> str:
 def save_reading(speed_kmh: float):
     latest_data["speed_kmh"] = round(speed_kmh, 2)
     latest_data["status"] = get_classification(speed_kmh)
-    latest_data["timestamp"] = datetime.now(ZoneInfo("Asia/Manila")).strftime("%I:%M:%S %p")
+    latest_data["timestamp"] = get_manila_now()
+    latest_data["last_seen"] = time.time()
 
 async def forward_to_render(speed_kmh: float):
     try:
@@ -84,14 +90,26 @@ def push_wind(speed_kmh: float):
 
 @app.get("/api/wind")
 def read_wind():
-    return latest_data
+    is_offline = False
+    status_text = latest_data["status"]
+    if latest_data["last_seen"] > 0 and (time.time() - latest_data["last_seen"]) > 15:
+        is_offline = True
+        status_text = f"Station Offline (Last seen: {latest_data['timestamp']})"
+
+    return {
+        "speed_kmh": latest_data["speed_kmh"],
+        "status": status_text,
+        "timestamp": latest_data["timestamp"],
+        "offline": is_offline,
+    }
 
 @app.post("/api/upload-image")
 async def upload_image(request: Request, background_tasks: BackgroundTasks):
     img_bytes = await request.body()
     if img_bytes:
         latest_image["bytes"] = img_bytes
-        latest_image["timestamp"] = datetime.now(ZoneInfo("Asia/Manila")).strftime("%I:%M:%S %p")
+        latest_image["timestamp"] = get_manila_now()
+        latest_image["last_seen"] = time.time()
         if not os.environ.get("RENDER"):
             background_tasks.add_task(forward_image_to_render, img_bytes)
     return {"ok": True, "size": len(img_bytes)}
@@ -104,7 +122,12 @@ def get_latest_image():
 
 @app.get("/api/image-meta")
 def get_image_meta():
-    return {"has_image": len(latest_image["bytes"]) > 0, "timestamp": latest_image["timestamp"]}
+    cam_offline = latest_image["last_seen"] > 0 and (time.time() - latest_image["last_seen"]) > 45
+    return {
+        "has_image": len(latest_image["bytes"]) > 0,
+        "timestamp": latest_image["timestamp"],
+        "offline": cam_offline,
+    }
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
@@ -116,16 +139,19 @@ def dashboard():
         <title>CoastWatch Live</title>
         <style>
             body { font-family: sans-serif; background: #0f172a; color: white; display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 24px 12px; margin: 0; }
+            .live-clock { color: #94a3b8; font-size: 0.95rem; font-weight: bold; letter-spacing: 0.3px; }
             .card { background: #1e293b; padding: 28px; border-radius: 16px; text-align: center; width: 90%; max-width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
             h2 { color: #38bdf8; margin-top: 0; }
             .speed { font-size: 4rem; font-weight: bold; margin: 16px 0; }
             .unit { font-size: 1.2rem; color: #94a3b8; }
-            .badge { background: #0284c7; padding: 8px 16px; border-radius: 20px; display: inline-block; font-weight: bold; }
+            .badge { background: #0284c7; padding: 8px 16px; border-radius: 20px; display: inline-block; font-weight: bold; transition: background 0.3s; }
+            .badge.offline { background: #64748b; }
             .time { margin-top: 16px; color: #94a3b8; font-size: 0.9rem; }
             img { width: 100%; border-radius: 12px; border: 2px solid #334155; display: none; margin-top: 12px; }
         </style>
     </head>
     <body>
+        <div class="live-clock" id="liveClock">Loading Philippine Time...</div>
         <div class="card">
             <h2>CoastWatch Wind</h2>
             <div class="speed"><span id="val">0.0</span> <span class="unit">km/h</span></div>
@@ -138,25 +164,49 @@ def dashboard():
             <div class="time" id="camTime">Waiting for ESP32-CAM...</div>
         </div>
         <script>
+            function updateClock() {
+                const now = new Date();
+                const opts = {
+                    timeZone: 'Asia/Manila',
+                    weekday: 'short',
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit'
+                };
+                document.getElementById('liveClock').innerText = now.toLocaleString('en-PH', opts) + ' PHT';
+            }
             async function fetchWind() {
                 const res = await fetch('/api/wind');
                 const data = await res.json();
                 document.getElementById('val').innerText = data.speed_kmh.toFixed(1);
-                document.getElementById('status').innerText = data.status;
+                const badge = document.getElementById('status');
+                badge.innerText = data.status;
+                if (data.offline) {
+                    badge.classList.add('offline');
+                } else {
+                    badge.classList.remove('offline');
+                }
                 document.getElementById('time').innerText = data.timestamp;
             }
             async function fetchCam() {
                 const metaRes = await fetch('/api/image-meta');
                 const meta = await metaRes.json();
-                document.getElementById('camTime').innerText = "Photo: " + meta.timestamp;
+                const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
+                const suffix = meta.offline ? ")" : "";
+                document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
                 if (meta.has_image) {
                     const img = document.getElementById('camImg');
                     img.src = '/api/latest-image?t=' + Date.now();
                     img.style.display = 'block';
                 }
             }
+            setInterval(updateClock, 1000);
             setInterval(fetchWind, 2000);
             setInterval(fetchCam, 5000);
+            updateClock();
             fetchWind();
             fetchCam();
         </script>
