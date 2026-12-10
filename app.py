@@ -101,6 +101,7 @@ def read_wind():
         "status": status_text,
         "timestamp": latest_data["timestamp"],
         "offline": is_offline,
+        "has_data": latest_data["last_seen"] > 0,
     }
 
 @app.post("/api/upload-image")
@@ -178,31 +179,75 @@ def dashboard():
                 };
                 document.getElementById('liveClock').innerText = now.toLocaleString('en-PH', opts) + ' PHT';
             }
-            async function fetchWind() {
-                const res = await fetch('/api/wind');
-                const data = await res.json();
-                document.getElementById('val').innerText = data.speed_kmh.toFixed(1);
+
+            function renderWind(speed, status, timestamp, offline) {
+                document.getElementById('val').innerText = Number(speed).toFixed(1);
                 const badge = document.getElementById('status');
-                badge.innerText = data.status;
-                if (data.offline) {
+                badge.innerText = status;
+                if (offline) {
                     badge.classList.add('offline');
                 } else {
                     badge.classList.remove('offline');
                 }
-                document.getElementById('time').innerText = data.timestamp;
+                document.getElementById('time').innerText = timestamp;
             }
+
+            async function fetchWind() {
+                try {
+                    const res = await fetch('/api/wind');
+                    const data = await res.json();
+                    if (data.has_data) {
+                        localStorage.setItem('cw_wind', JSON.stringify(data));
+                        renderWind(data.speed_kmh, data.status, data.timestamp, data.offline);
+                    } else {
+                        const saved = localStorage.getItem('cw_wind');
+                        if (saved) {
+                            const prev = JSON.parse(saved);
+                            renderWind(prev.speed_kmh, `Station Offline (Last seen: ${prev.timestamp})`, prev.timestamp, true);
+                        }
+                    }
+                } catch (e) {}
+            }
+
+            function saveBlobToStorage(blob) {
+                const reader = new FileReader();
+                reader.onloadend = () => {
+                    try { localStorage.setItem('cw_cam_img', reader.result); } catch (e) {}
+                };
+                reader.readAsDataURL(blob);
+            }
+
             async function fetchCam() {
-                const metaRes = await fetch('/api/image-meta');
-                const meta = await metaRes.json();
-                const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
-                const suffix = meta.offline ? ")" : "";
-                document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
-                if (meta.has_image) {
+                try {
+                    const metaRes = await fetch('/api/image-meta');
+                    const meta = await metaRes.json();
                     const img = document.getElementById('camImg');
-                    img.src = '/api/latest-image?t=' + Date.now();
-                    img.style.display = 'block';
-                }
+
+                    if (meta.has_image) {
+                        localStorage.setItem('cw_cam_time', meta.timestamp);
+                        const prefix = meta.offline ? "Camera Offline (Last photo: " : "Photo: ";
+                        const suffix = meta.offline ? ")" : "";
+                        document.getElementById('camTime').innerText = prefix + meta.timestamp + suffix;
+
+                        const imgRes = await fetch('/api/latest-image?t=' + Date.now());
+                        if (imgRes.status === 200) {
+                            const blob = await imgRes.blob();
+                            img.src = URL.createObjectURL(blob);
+                            img.style.display = 'block';
+                            saveBlobToStorage(blob);
+                        }
+                    } else {
+                        const savedImg = localStorage.getItem('cw_cam_img');
+                        const savedTime = localStorage.getItem('cw_cam_time');
+                        if (savedImg && savedTime) {
+                            img.src = savedImg;
+                            img.style.display = 'block';
+                            document.getElementById('camTime').innerText = `Camera Offline (Last photo: ${savedTime})`;
+                        }
+                    }
+                } catch (e) {}
             }
+
             setInterval(updateClock, 1000);
             setInterval(fetchWind, 2000);
             setInterval(fetchCam, 5000);
